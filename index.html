@@ -6,6 +6,8 @@
     <title>MV Drywall Invoice & Estimate Generator</title>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
     <script src="invoice-pdf.js"></script>
+    <!-- Google Maps geocoding. Replace YOUR_GOOGLE_API_KEY with your restricted key. -->
+    <script src="https://maps.googleapis.com/maps/api/js?key=YOUR_GOOGLE_API_KEY&loading=async"></script>
     <style>
         * {
             margin: 0;
@@ -603,77 +605,76 @@
             return STATE_ABBR[key] || String(name).trim();
         }
 
-        // Business operates only in Nebraska and Iowa, so every lookup is scoped there.
-        const SEARCH_VIEWBOX = '-104.05,43.50,-90.14,40.00';  // NE + IA bounding box
-        const REGION_STATES = ['Nebraska', 'Iowa'];
+        // Business operates only in Nebraska and Iowa. We bias Google toward this
+        // box and then accept only results whose state is NE or IA.
+        const REGION_CODES = ['NE', 'IA'];
+        const REGION_BOUNDS = { north: 43.50, south: 40.00, east: -90.14, west: -104.05 };
 
         // Holds the in-flight geocode so the submit handler can wait on it.
         let geocodePending = null;
 
-        // Runs one Nominatim query and returns the array of candidates. We ask for
-        // several (not one) because Nominatim's viewbox only biases ranking — it does
-        // NOT filter — so an out-of-region result can rank first.
-        async function nominatimSearch(query) {
-            const params = new URLSearchParams({
-                format: 'json', q: query, addressdetails: '1', limit: '10',
-                countrycodes: 'us', viewbox: SEARCH_VIEWBOX, bounded: '0'
+        // Pulls city / state / ZIP out of a Google geocoder result. Google gives the
+        // state as a 2-letter code directly (short_name), and resolves house-level
+        // addresses — including new construction — that the free data couldn't.
+        function googleComponents(result) {
+            let city = '', state = '', zip = '', cityFallback = '';
+            (result.address_components || []).forEach(c => {
+                const t = c.types;
+                if (t.includes('locality')) city = c.long_name;
+                else if (t.includes('administrative_area_level_1')) state = c.short_name;
+                else if (t.includes('postal_code')) zip = c.long_name;
+                else if (!cityFallback && (t.includes('sublocality') ||
+                         t.includes('administrative_area_level_3') ||
+                         t.includes('neighborhood'))) {
+                    cityFallback = c.long_name;
+                }
             });
-            const response = await fetch(
-                `https://nominatim.openstreetmap.org/search?${params.toString()}`,
-                { headers: { 'User-Agent': 'MV Drywall Invoice Generator' } }
-            );
-            if (!response.ok) throw new Error('Geocoding service unavailable');
-            return response.json();
-        }
-
-        // Picks the first candidate whose state is Nebraska or Iowa — the guarantee
-        // that an out-of-region address can never land on an invoice.
-        function firstRegionMatch(candidates) {
-            if (!Array.isArray(candidates)) return null;
-            for (const c of candidates) {
-                const st = (c.address && c.address.state || '').toLowerCase();
-                if (REGION_STATES.some(s => s.toLowerCase() === st)) return c;
-            }
-            return null;
+            return { city: city || cityFallback, state, zip };
         }
 
         async function geocodeAddress(streetAddress) {
+            const info = document.getElementById('locationInfo');
+            // The Google Maps library must be loaded (it is set up in the <head>)
+            if (typeof google === 'undefined' || !google.maps || !google.maps.Geocoder) {
+                info.innerHTML = 'Address lookup is not configured yet.';
+                info.style.color = '#f44336';
+                console.error('Google Maps library not loaded — check the API key in the <head> script tag.');
+                return;
+            }
             try {
-                // Strip a trailing state the person may have typed, so we don't
-                // build a doubled query like "..., NE, Nebraska".
-                const cleaned = streetAddress.replace(/,\s*(NE|IA|Nebraska|Iowa)\s*$/i, '').trim();
+                const geocoder = new google.maps.Geocoder();
+                const { results } = await geocoder.geocode({
+                    address: streetAddress,
+                    region: 'us',
+                    bounds: REGION_BOUNDS
+                });
 
-                // Pass 1: plain query, filtered to NE/IA only.
-                let match = firstRegionMatch(await nominatimSearch(cleaned));
-
-                // Pass 2: if nothing in-region, append each region state and retry.
-                if (!match) {
-                    for (const state of REGION_STATES) {
-                        match = firstRegionMatch(await nominatimSearch(`${cleaned}, ${state}`));
-                        if (match) break;
-                    }
+                // Accept only a Nebraska or Iowa result.
+                let picked = null, comp = null;
+                for (const r of (results || [])) {
+                    const c = googleComponents(r);
+                    if (REGION_CODES.includes(c.state)) { picked = r; comp = c; break; }
                 }
 
-                if (match && match.address) {
-                    const address = match.address;
-                    currentLocation.city = address.city || address.town || address.village || '';
-                    currentLocation.state = abbreviateState(address.state || '');
-                    currentLocation.zipCode = address.postcode || '';
+                if (picked && comp) {
+                    currentLocation.city = comp.city;
+                    currentLocation.state = comp.state;
+                    currentLocation.zipCode = comp.zip;
 
                     if (currentLocation.city && currentLocation.state) {
-                        document.getElementById('locationInfo').innerHTML =
+                        info.innerHTML =
                             `Found: ${currentLocation.city}, ${currentLocation.state} ${currentLocation.zipCode}`;
-                        document.getElementById('locationInfo').style.color = '#4caf50';
+                        info.style.color = '#4caf50';
                     } else {
                         throw new Error('Incomplete address data');
                     }
                 } else {
-                    throw new Error('Address not found');
+                    throw new Error('Address not found in Nebraska or Iowa');
                 }
             } catch (error) {
-                document.getElementById('locationInfo').innerHTML =
+                info.innerHTML =
                     'Could not find that address in Nebraska or Iowa. Please check the street address.';
-                document.getElementById('locationInfo').style.color = '#f44336';
+                info.style.color = '#f44336';
                 console.error('Geocoding error:', error);
 
                 currentLocation.city = '';
