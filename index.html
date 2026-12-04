@@ -257,6 +257,13 @@
                 
                 <label for="customCustomerAddress" style="margin-top: 15px;">Business Address</label>
                 <input type="text" id="customCustomerAddress" placeholder="e.g., 123 Main St, City, State ZIP">
+
+                <div style="margin-top: 15px; display: flex; align-items: center; gap: 8px;">
+                    <input type="checkbox" id="saveCustomCustomer" style="width: auto; margin: 0;">
+                    <label for="saveCustomCustomer" style="margin: 0; font-weight: normal; cursor: pointer;">
+                        Save this contact for future use
+                    </label>
+                </div>
             </div>
 
             <div class="form-group">
@@ -331,6 +338,68 @@
                 }).catch(err => console.error('Sheet logging failed:', err));
             } catch (err) {
                 console.error('Sheet logging error:', err);
+            }
+        }
+
+        // ---- Saved custom contacts ----
+        // Contacts the person chooses to save go in a "Clients" tab of the Google
+        // Sheet, so they persist and sync across every device.
+
+        function clientKey(name) {
+            return String(name).trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+                || ('client-' + Date.now());
+        }
+
+        function addClientOption(key, info) {
+            const select = document.getElementById('customer');
+            // Skip if this contact (by key or by name) is already in the list
+            const nameExists = Object.keys(customers).some(k => (customers[k].name || '') === info.name);
+            if (customers[key] || nameExists) { customers[key] = info; return; }
+            customers[key] = info;
+            if ([...select.options].some(o => o.value === key)) return;
+            const opt = document.createElement('option');
+            opt.value = key;
+            opt.textContent = info.business ? `${info.name} (${info.business})` : info.name;
+            const customOpt = [...select.options].find(o => o.value === 'custom');
+            select.insertBefore(opt, customOpt);
+        }
+
+        function saveClient(info) {
+            if (!info.name) return;
+            try {
+                fetch(SHEET_LOG_URL, {
+                    method: 'POST',
+                    mode: 'no-cors',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    body: JSON.stringify({
+                        resource: 'client',
+                        name: info.name, business: info.business || '',
+                        phone: info.phone || '', address: info.address || ''
+                    })
+                }).catch(err => console.error('Client save failed:', err));
+            } catch (err) {
+                console.error('Client save error:', err);
+            }
+            addClientOption(clientKey(info.name), info);
+        }
+
+        async function loadSavedClients() {
+            try {
+                const res = await fetch(SHEET_LOG_URL + '?resource=clients');
+                if (!res.ok) throw new Error('status ' + res.status);
+                const rows = await res.json();
+                if (!Array.isArray(rows)) return;
+                const byKey = {};
+                rows.forEach(r => {
+                    if (!r.name) return;
+                    byKey[clientKey(r.name)] = {
+                        name: r.name, business: r.business || '',
+                        phone: r.phone || '', address: r.address || ''
+                    };
+                });
+                Object.entries(byKey).forEach(([key, info]) => addClientOption(key, info));
+            } catch (err) {
+                console.error('Could not load saved contacts:', err);
             }
         }
 
@@ -514,32 +583,85 @@
                 'Enter street address to auto-detect city, state, and ZIP';
         }
 
+        // Nominatim returns full state names ("Nebraska"); invoices use "NE".
+        const STATE_ABBR = {
+            'alabama':'AL','alaska':'AK','arizona':'AZ','arkansas':'AR','california':'CA',
+            'colorado':'CO','connecticut':'CT','delaware':'DE','florida':'FL','georgia':'GA',
+            'hawaii':'HI','idaho':'ID','illinois':'IL','indiana':'IN','iowa':'IA',
+            'kansas':'KS','kentucky':'KY','louisiana':'LA','maine':'ME','maryland':'MD',
+            'massachusetts':'MA','michigan':'MI','minnesota':'MN','mississippi':'MS','missouri':'MO',
+            'montana':'MT','nebraska':'NE','nevada':'NV','new hampshire':'NH','new jersey':'NJ',
+            'new mexico':'NM','new york':'NY','north carolina':'NC','north dakota':'ND','ohio':'OH',
+            'oklahoma':'OK','oregon':'OR','pennsylvania':'PA','rhode island':'RI','south carolina':'SC',
+            'south dakota':'SD','tennessee':'TN','texas':'TX','utah':'UT','vermont':'VT',
+            'virginia':'VA','washington':'WA','west virginia':'WV','wisconsin':'WI','wyoming':'WY',
+            'district of columbia':'DC'
+        };
+        function abbreviateState(name) {
+            if (!name) return '';
+            const key = String(name).trim().toLowerCase();
+            return STATE_ABBR[key] || String(name).trim();
+        }
+
+        // Business operates only in Nebraska and Iowa, so every lookup is scoped there.
+        const SEARCH_VIEWBOX = '-104.05,43.50,-90.14,40.00';  // NE + IA bounding box
+        const REGION_STATES = ['Nebraska', 'Iowa'];
+
+        // Holds the in-flight geocode so the submit handler can wait on it.
+        let geocodePending = null;
+
+        // Runs one Nominatim query and returns the array of candidates. We ask for
+        // several (not one) because Nominatim's viewbox only biases ranking — it does
+        // NOT filter — so an out-of-region result can rank first.
+        async function nominatimSearch(query) {
+            const params = new URLSearchParams({
+                format: 'json', q: query, addressdetails: '1', limit: '10',
+                countrycodes: 'us', viewbox: SEARCH_VIEWBOX, bounded: '0'
+            });
+            const response = await fetch(
+                `https://nominatim.openstreetmap.org/search?${params.toString()}`,
+                { headers: { 'User-Agent': 'MV Drywall Invoice Generator' } }
+            );
+            if (!response.ok) throw new Error('Geocoding service unavailable');
+            return response.json();
+        }
+
+        // Picks the first candidate whose state is Nebraska or Iowa — the guarantee
+        // that an out-of-region address can never land on an invoice.
+        function firstRegionMatch(candidates) {
+            if (!Array.isArray(candidates)) return null;
+            for (const c of candidates) {
+                const st = (c.address && c.address.state || '').toLowerCase();
+                if (REGION_STATES.some(s => s.toLowerCase() === st)) return c;
+            }
+            return null;
+        }
+
         async function geocodeAddress(streetAddress) {
             try {
-                // Use OpenStreetMap Nominatim to search for the address
-                const response = await fetch(
-                    `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(streetAddress)}&addressdetails=1&limit=1`,
-                    {
-                        headers: {
-                            'User-Agent': 'MV Drywall Invoice Generator'
-                        }
+                // Strip a trailing state the person may have typed, so we don't
+                // build a doubled query like "..., NE, Nebraska".
+                const cleaned = streetAddress.replace(/,\s*(NE|IA|Nebraska|Iowa)\s*$/i, '').trim();
+
+                // Pass 1: plain query, filtered to NE/IA only.
+                let match = firstRegionMatch(await nominatimSearch(cleaned));
+
+                // Pass 2: if nothing in-region, append each region state and retry.
+                if (!match) {
+                    for (const state of REGION_STATES) {
+                        match = firstRegionMatch(await nominatimSearch(`${cleaned}, ${state}`));
+                        if (match) break;
                     }
-                );
-                
-                if (!response.ok) {
-                    throw new Error('Geocoding service unavailable');
                 }
-                
-                const data = await response.json();
-                
-                if (data && data.length > 0 && data[0].address) {
-                    const address = data[0].address;
+
+                if (match && match.address) {
+                    const address = match.address;
                     currentLocation.city = address.city || address.town || address.village || '';
-                    currentLocation.state = address.state || '';
+                    currentLocation.state = abbreviateState(address.state || '');
                     currentLocation.zipCode = address.postcode || '';
-                    
+
                     if (currentLocation.city && currentLocation.state) {
-                        document.getElementById('locationInfo').innerHTML = 
+                        document.getElementById('locationInfo').innerHTML =
                             `Found: ${currentLocation.city}, ${currentLocation.state} ${currentLocation.zipCode}`;
                         document.getElementById('locationInfo').style.color = '#4caf50';
                     } else {
@@ -549,16 +671,34 @@
                     throw new Error('Address not found');
                 }
             } catch (error) {
-                document.getElementById('locationInfo').innerHTML = 
-                    'Could not find address. Please verify the street address is correct.';
+                document.getElementById('locationInfo').innerHTML =
+                    'Could not find that address in Nebraska or Iowa. Please check the street address.';
                 document.getElementById('locationInfo').style.color = '#f44336';
                 console.error('Geocoding error:', error);
-                
-                // Clear the location data if geocoding fails
+
                 currentLocation.city = '';
                 currentLocation.state = '';
                 currentLocation.zipCode = '';
             }
+        }
+
+        // Builds the job-site address, appending only the pieces the person didn't type.
+        function containsToken(haystack, needle) {
+            if (!needle) return false;
+            const escaped = String(needle).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return new RegExp('\\b' + escaped + '\\b', 'i').test(haystack);
+        }
+        function buildFullAddress(street, loc) {
+            let result = String(street || '').trim().replace(/,\s*$/, '');
+            if (!result) return result;
+            const stateAbbr = abbreviateState(loc.state);
+            const needCity  = loc.city && !containsToken(result, loc.city);
+            const needState = stateAbbr && !containsToken(result, stateAbbr) && !containsToken(result, loc.state);
+            const needZip   = loc.zipCode && !containsToken(result, loc.zipCode);
+            if (needCity)  result += ', ' + loc.city;
+            if (needState) result += ', ' + stateAbbr;
+            if (needZip)   result += ' ' + loc.zipCode;
+            return result;
         }
 
         function setTodayDate() {
@@ -609,6 +749,7 @@
             getCurrentLocation();
             setTodayDate();
             loadNextInvoiceNumber();   // fetch the next sequential number
+            loadSavedClients();        // populate the dropdown with saved contacts
             prefillFromUrl();          // estimate → invoice conversion
             updateInvoiceNumberField();
             
@@ -638,7 +779,7 @@
                         'Searching for address...';
                     
                     typingTimer = setTimeout(() => {
-                        geocodeAddress(address);
+                        geocodePending = geocodeAddress(address);
                     }, doneTypingInterval);
                 } else {
                     document.getElementById('locationInfo').innerHTML = 
@@ -685,35 +826,28 @@
                         phone: customPhone,
                         address: customAddress
                     };
+
+                    // Save this contact for next time, if the box is checked
+                    if (document.getElementById('saveCustomCustomer').checked) {
+                        saveClient(customerInfo);
+                    }
                 } else {
                     customerInfo = customers[customerSelect];
                 }
                 
                 const streetAddress = document.getElementById('streetAddress').value.trim();
-                
-                // Smart address construction - avoid duplicate city names
-                // Examples:
-                //   Input: "1234 Red St, Oaktown" + Geocoded: "Oaktown, NY 91000"
-                //   Result: "1234 Red St, Oaktown" (user already has city, don't duplicate)
-                //
-                //   Input: "1234 Red St" + Geocoded: "Oaktown, NY 91000"  
-                //   Result: "1234 Red St, Oaktown, NY 91000" (append geocoded data)
-                let fullAddress;
-                
-                // Check if the user already included city/state in their street address
-                const streetLower = streetAddress.toLowerCase();
-                const cityLower = currentLocation.city.toLowerCase();
-                
-                if (streetLower.includes(cityLower) || 
-                    streetLower.includes(currentLocation.state.toLowerCase()) ||
-                    streetLower.includes(currentLocation.zipCode)) {
-                    // User already typed city/state/zip, just use what they typed
-                    fullAddress = streetAddress;
-                } else {
-                    // Append the geocoded city, state, zip
-                    fullAddress = `${streetAddress}, ${currentLocation.city}, ${currentLocation.state} ${currentLocation.zipCode}`;
+
+                // If a lookup is still running (or hasn't run yet because the person
+                // submitted quickly), wait for it so city/state/ZIP get filled in.
+                if (geocodePending) {
+                    try { await geocodePending; } catch (e) { /* handled inside */ }
+                } else if (streetAddress && !currentLocation.city) {
+                    try { await geocodeAddress(streetAddress); } catch (e) { /* handled inside */ }
                 }
-                
+
+                // Append only the pieces the person didn't already type.
+                const fullAddress = buildFullAddress(streetAddress, currentLocation);
+
                 const invoiceDate = document.getElementById('invoiceDate').value;
                 const jobDate = document.getElementById('jobDate').value || 'N/A';
                 const amount = parseFloat(document.getElementById('amount').value);
@@ -773,6 +907,7 @@
             document.getElementById('customCustomerBusiness').value = '';
             document.getElementById('customCustomerPhone').value = '';
             document.getElementById('customCustomerAddress').value = '';
+            document.getElementById('saveCustomCustomer').checked = false;
 
             // Job / amount / comments fields
             document.getElementById('streetAddress').value = '';
