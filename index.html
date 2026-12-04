@@ -643,10 +643,17 @@
             }
             try {
                 const geocoder = new google.maps.Geocoder();
-                const { results } = await geocoder.geocode({
-                    address: streetAddress,
-                    region: 'us',
-                    bounds: REGION_BOUNDS
+                // Use the callback form wrapped in a Promise — works on every version
+                // of the Maps library (some return a Promise, some only a callback).
+                const results = await new Promise((resolve, reject) => {
+                    geocoder.geocode(
+                        { address: streetAddress, region: 'us', bounds: REGION_BOUNDS },
+                        (res, status) => {
+                            if (status === 'OK' && res) resolve(res);
+                            else if (status === 'ZERO_RESULTS') resolve([]);
+                            else reject(new Error('Geocoder status: ' + status));
+                        }
+                    );
                 });
 
                 // Accept only a Nebraska or Iowa result.
